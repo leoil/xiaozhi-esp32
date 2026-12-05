@@ -7,6 +7,8 @@
 #include "i2c_device.h"
 #include "assets/lang_config.h"
 #include "backlight.h"
+#include "power_save_timer.h"
+#include "display/lvgl_display/lvgl_theme.h"
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_io.h>
@@ -18,6 +20,8 @@
 #include "M5IOE1.h"
 #include "M5PM1.h"
 #include "esp_timer.h"
+#include <algorithm>
+#include <mutex>
 
 #define TAG "M5StackChainCaptainBoard"
 
@@ -69,12 +73,215 @@ typedef enum {
     BSP_PA_MODE_4 = 4,
 } bsp_pa_mode_t;
 
+class M5Ioe1Backlight : public Backlight {
+public:
+    explicit M5Ioe1Backlight(M5IOE1& ioe) : ioe_(ioe) {
+        brightness_ = 100;
+        target_brightness_ = 100;
+    }
+
+protected:
+    void SetBrightnessImpl(uint8_t brightness) override {
+        if (brightness != target_brightness_ && brightness != 0 && brightness != 100 && (brightness % 5) != 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        ioe_.setPwmDuty(M5IOE1_PWM_CH3, brightness, false, true);
+    }
+
+private:
+    M5IOE1& ioe_;
+    std::mutex mutex_;
+};
+
+class ChainCaptainDisplay : public SpiLcdDisplay {
+public:
+    using SpiLcdDisplay::SpiLcdDisplay;
+
+    ~ChainCaptainDisplay() override {
+        if (vol_hud_timer_ != nullptr) {
+            esp_timer_stop(vol_hud_timer_);
+            esp_timer_delete(vol_hud_timer_);
+            vol_hud_timer_ = nullptr;
+        }
+    }
+
+    void SetupUI() override {
+        SpiLcdDisplay::SetupUI();
+        DisplayLockGuard lock(this);
+
+        if (bottom_bar_ != nullptr) {
+            lv_obj_set_style_max_height(bottom_bar_, 82, 0);
+            lv_obj_set_style_clip_corner(bottom_bar_, true, 0);
+        }
+
+        auto* screen = lv_screen_active();
+        vol_up_hint_ = CreateHintPill(screen, "+", LV_ALIGN_TOP_RIGHT, -2, 34);
+        vol_down_hint_ = CreateHintPill(screen, "-", LV_ALIGN_BOTTOM_RIGHT, -2, -36);
+
+        vol_hud_ = lv_obj_create(screen);
+        lv_obj_set_size(vol_hud_, 28, 118);
+        lv_obj_set_style_radius(vol_hud_, 12, 0);
+        lv_obj_set_style_border_width(vol_hud_, 1, 0);
+        lv_obj_set_style_pad_all(vol_hud_, 4, 0);
+        lv_obj_set_style_pad_row(vol_hud_, 4, 0);
+        lv_obj_set_scrollbar_mode(vol_hud_, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_set_flex_flow(vol_hud_, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(vol_hud_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_align(vol_hud_, LV_ALIGN_RIGHT_MID, -4, 0);
+
+        vol_track_ = lv_obj_create(vol_hud_);
+        lv_obj_set_size(vol_track_, 8, 76);
+        lv_obj_set_style_radius(vol_track_, 4, 0);
+        lv_obj_set_style_border_width(vol_track_, 0, 0);
+        lv_obj_set_style_pad_all(vol_track_, 0, 0);
+        lv_obj_set_scrollbar_mode(vol_track_, LV_SCROLLBAR_MODE_OFF);
+
+        vol_fill_ = lv_obj_create(vol_track_);
+        lv_obj_set_size(vol_fill_, 8, 54);
+        lv_obj_set_style_radius(vol_fill_, 4, 0);
+        lv_obj_set_style_border_width(vol_fill_, 0, 0);
+        lv_obj_set_style_pad_all(vol_fill_, 0, 0);
+        lv_obj_set_scrollbar_mode(vol_fill_, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_align(vol_fill_, LV_ALIGN_BOTTOM_MID, 0, 0);
+
+        vol_label_ = lv_label_create(vol_hud_);
+        lv_label_set_text(vol_label_, "70");
+        lv_obj_add_flag(vol_hud_, LV_OBJ_FLAG_HIDDEN);
+
+        const esp_timer_create_args_t timer_args = {
+            .callback = [](void* arg) {
+                Application::GetInstance().Schedule([self = static_cast<ChainCaptainDisplay*>(arg)]() {
+                    self->HideVolumeOverlay();
+                });
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "vol_hud_timer",
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &vol_hud_timer_));
+
+        ApplyOverlayTheme();
+    }
+
+    void SetTheme(Theme* theme) override {
+        SpiLcdDisplay::SetTheme(theme);
+        DisplayLockGuard lock(this);
+        ApplyOverlayTheme();
+    }
+
+    void ShowVolumeOverlay(int volume, bool muted, int active_dir) {
+        if (!setup_ui_called_ || vol_hud_ == nullptr) {
+            return;
+        }
+        volume = std::clamp(volume, 0, 100);
+        {
+            DisplayLockGuard lock(this);
+            const int fill_h = (volume * 76) / 100;
+            if (vol_fill_ != nullptr) {
+                lv_obj_set_height(vol_fill_, std::max(fill_h, 2));
+                lv_obj_set_style_bg_color(vol_fill_, lv_color_hex(muted ? 0xF87171 : 0x38BDF8), 0);
+                lv_obj_align(vol_fill_, LV_ALIGN_BOTTOM_MID, 0, 0);
+            }
+            if (vol_label_ != nullptr) {
+                std::string txt = muted ? "M" : std::to_string(volume);
+                lv_label_set_text(vol_label_, txt.c_str());
+            }
+            if (vol_up_hint_ != nullptr) {
+                lv_obj_set_style_bg_opa(vol_up_hint_, active_dir > 0 ? LV_OPA_90 : LV_OPA_40, 0);
+            }
+            if (vol_down_hint_ != nullptr) {
+                lv_obj_set_style_bg_opa(vol_down_hint_, active_dir < 0 ? LV_OPA_90 : LV_OPA_40, 0);
+            }
+            lv_obj_remove_flag(vol_hud_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(vol_hud_);
+        }
+        if (vol_hud_timer_ != nullptr) {
+            esp_timer_stop(vol_hud_timer_);
+            esp_timer_start_once(vol_hud_timer_, 2000 * 1000);
+        }
+    }
+
+    void HideVolumeOverlay() {
+        if (!setup_ui_called_ || vol_hud_ == nullptr) {
+            return;
+        }
+        DisplayLockGuard lock(this);
+        lv_obj_add_flag(vol_hud_, LV_OBJ_FLAG_HIDDEN);
+        if (vol_up_hint_ != nullptr) {
+            lv_obj_set_style_bg_opa(vol_up_hint_, LV_OPA_40, 0);
+        }
+        if (vol_down_hint_ != nullptr) {
+            lv_obj_set_style_bg_opa(vol_down_hint_, LV_OPA_40, 0);
+        }
+    }
+
+private:
+    lv_obj_t* CreateHintPill(lv_obj_t* parent, const char* symbol, lv_align_t align, int32_t x_ofs, int32_t y_ofs) {
+        lv_obj_t* pill = lv_obj_create(parent);
+        lv_obj_set_size(pill, 18, 24);
+        lv_obj_set_style_radius(pill, 9, 0);
+        lv_obj_set_style_border_width(pill, 1, 0);
+        lv_obj_set_style_pad_all(pill, 0, 0);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_40, 0);
+        lv_obj_set_scrollbar_mode(pill, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_align(pill, align, x_ofs, y_ofs);
+
+        lv_obj_t* lbl = lv_label_create(pill);
+        lv_label_set_text(lbl, symbol);
+        lv_obj_center(lbl);
+        return pill;
+    }
+
+    void ApplyOverlayTheme() {
+        auto* lvgl_theme = static_cast<LvglTheme*>(current_theme_);
+        if (lvgl_theme == nullptr) {
+            return;
+        }
+        const lv_color_t bg = lvgl_theme->background_color();
+        const lv_color_t fg = lvgl_theme->text_color();
+        const lv_color_t border = lv_color_hex(0x38BDF8);
+
+        for (lv_obj_t* pill : {vol_up_hint_, vol_down_hint_}) {
+            if (pill != nullptr) {
+                lv_obj_set_style_bg_color(pill, bg, 0);
+                lv_obj_set_style_text_color(pill, fg, 0);
+                lv_obj_set_style_border_color(pill, fg, 0);
+                lv_obj_set_style_border_opa(pill, LV_OPA_30, 0);
+            }
+        }
+        if (vol_hud_ != nullptr) {
+            lv_obj_set_style_bg_color(vol_hud_, bg, 0);
+            lv_obj_set_style_bg_opa(vol_hud_, LV_OPA_80, 0);
+            lv_obj_set_style_border_color(vol_hud_, border, 0);
+            lv_obj_set_style_border_opa(vol_hud_, LV_OPA_60, 0);
+            lv_obj_set_style_text_color(vol_hud_, fg, 0);
+        }
+        if (vol_track_ != nullptr) {
+            lv_obj_set_style_bg_color(vol_track_, fg, 0);
+            lv_obj_set_style_bg_opa(vol_track_, LV_OPA_20, 0);
+        }
+    }
+
+    lv_obj_t* vol_up_hint_ = nullptr;
+    lv_obj_t* vol_down_hint_ = nullptr;
+    lv_obj_t* vol_hud_ = nullptr;
+    lv_obj_t* vol_track_ = nullptr;
+    lv_obj_t* vol_fill_ = nullptr;
+    lv_obj_t* vol_label_ = nullptr;
+    esp_timer_handle_t vol_hud_timer_ = nullptr;
+};
+
 class M5StackChainCaptainBoard : public WifiBoard {
 private:
     Button boot_button_;
     Button volume_up_button_;
     Button volume_down_button_;
-    LcdDisplay* display_;
+    ChainCaptainDisplay* display_;
+    M5Ioe1Backlight* backlight_ = nullptr;
+    PowerSaveTimer* power_save_timer_ = nullptr;
+    int saved_volume_ = 70;
     i2c_master_bus_handle_t i2c_bus_;
     M5PM1 pmic_;
     M5IOE1 ioe_;
@@ -217,13 +424,33 @@ private:
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
         esp_lcd_panel_disp_on_off(panel, true);
 
-        display_ = new SpiLcdDisplay(panel_io, panel,
-                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
-                                     DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        display_ = new ChainCaptainDisplay(panel_io, panel,
+                                             DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
+                                             DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+    }
+
+    void InitializePowerSaveTimer() {
+        power_save_timer_ = new PowerSaveTimer(-1, 60, -1);
+        power_save_timer_->OnEnterSleepMode([this]() {
+            GetDisplay()->SetPowerSaveMode(true);
+            if (backlight_ != nullptr) {
+                backlight_->SetBrightness(15);
+            }
+        });
+        power_save_timer_->OnExitSleepMode([this]() {
+            GetDisplay()->SetPowerSaveMode(false);
+            if (backlight_ != nullptr) {
+                backlight_->RestoreBrightness();
+            }
+        });
+        power_save_timer_->SetEnabled(true);
     }
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting && !WifiManager::GetInstance().IsConnected()) {
                 EnterWifiConfigMode();
@@ -231,20 +458,83 @@ private:
             app.ToggleChatState();
         });
 
+        boot_button_.OnLongPress([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+            if (backlight_ == nullptr) {
+                return;
+            }
+            static const int kPresets[] = {100, 60, 25, 5};
+            int cur = backlight_->brightness();
+            int next = kPresets[0];
+            for (size_t i = 0; i < sizeof(kPresets) / sizeof(kPresets[0]); ++i) {
+                if (cur >= kPresets[i] - 5) {
+                    next = kPresets[(i + 1) % (sizeof(kPresets) / sizeof(kPresets[0]))];
+                    break;
+                }
+            }
+            backlight_->SetBrightness(next, true);
+            display_->ShowNotification("亮度:" + std::to_string(next) + "%");
+        });
+
         volume_up_button_.OnClick([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
             auto* codec = GetAudioCodec();
             int volume = codec->output_volume() + 10;
             if (volume > 100) volume = 100;
             codec->SetOutputVolume(volume);
-            GetDisplay()->ShowNotification(std::string(Lang::Strings::VOLUME) + ":" + std::to_string(volume) + "%");
+            if (volume > 0) {
+                saved_volume_ = volume;
+            }
+            display_->ShowVolumeOverlay(volume, volume == 0, +1);
+        });
+
+        volume_up_button_.OnLongPress([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+            auto* cur_theme = display_->GetTheme();
+            const bool is_dark = (cur_theme != nullptr && cur_theme->name() == "dark");
+            const char* next_name = is_dark ? "light" : "dark";
+            auto* next_theme = LvglThemeManager::GetInstance().GetTheme(next_name);
+            if (next_theme != nullptr) {
+                display_->SetTheme(next_theme);
+                display_->ShowNotification(is_dark ? "浅水海洋主题" : "深海星光主题");
+            }
         });
 
         volume_down_button_.OnClick([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
             auto* codec = GetAudioCodec();
             int volume = codec->output_volume() - 10;
             if (volume < 0) volume = 0;
             codec->SetOutputVolume(volume);
-            GetDisplay()->ShowNotification(std::string(Lang::Strings::VOLUME) + ":" + std::to_string(volume) + "%");
+            if (volume > 0) {
+                saved_volume_ = volume;
+            }
+            display_->ShowVolumeOverlay(volume, volume == 0, -1);
+        });
+
+        volume_down_button_.OnLongPress([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+            auto* codec = GetAudioCodec();
+            int cur = codec->output_volume();
+            if (cur > 0) {
+                saved_volume_ = cur;
+                codec->SetOutputVolume(0);
+                display_->ShowVolumeOverlay(0, true, -1);
+            } else {
+                int restored = (saved_volume_ > 0) ? saved_volume_ : 70;
+                codec->SetOutputVolume(restored);
+                display_->ShowVolumeOverlay(restored, false, +1);
+            }
         });
     }
 
@@ -256,9 +546,12 @@ public:
           display_(nullptr),
           i2c_bus_(nullptr) {
         InitializeI2c();
+        backlight_ = new M5Ioe1Backlight(ioe_);
         InitializeSpi();
         InitializeLcdDisplay();
         InitializeButtons();
+        InitializePowerSaveTimer();
+        backlight_->RestoreBrightness();
         bsp_audio_set_pa_mode(BSP_PA_MODE_4);
     }
 
@@ -281,6 +574,17 @@ public:
 
     virtual Display* GetDisplay() override {
         return display_;
+    }
+
+    virtual Backlight* GetBacklight() override {
+        return backlight_;
+    }
+
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        if (level == PowerSaveLevel::PERFORMANCE && power_save_timer_ != nullptr) {
+            power_save_timer_->WakeUp();
+        }
+        WifiBoard::SetPowerSaveLevel(level);
     }
 
     virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
