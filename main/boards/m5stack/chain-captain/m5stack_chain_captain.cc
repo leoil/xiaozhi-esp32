@@ -23,8 +23,10 @@
 #include "M5IOE1.h"
 #include "M5PM1.h"
 #include "esp_timer.h"
+#include "bmi270_config.h"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -34,6 +36,139 @@
 #include <mutex>
 
 #define TAG "M5StackChainCaptainBoard"
+
+class Bmi270Driver {
+public:
+    bool Initialize(i2c_master_bus_handle_t bus) {
+        if (bus == nullptr) {
+            return false;
+        }
+        i2c_device_config_t dev_cfg = {};
+        dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        dev_cfg.device_address = 0x68;
+        dev_cfg.scl_speed_hz = 100000;
+        if (i2c_master_bus_add_device(bus, &dev_cfg, &dev_) != ESP_OK) {
+            ESP_LOGW(TAG, "BMI270 i2c add device failed");
+            return false;
+        }
+
+        uint8_t chip_id = 0;
+        if (!ReadReg(0x00, &chip_id, 1) || !ReadReg(0x00, &chip_id, 1) || chip_id != 0x24) {
+            ESP_LOGW(TAG, "BMI270 chip id mismatch: 0x%02x", chip_id);
+            return false;
+        }
+
+        if (!WriteReg8(0x7E, 0xB6)) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+
+        if (!WriteReg8(0x7C, 0x00)) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+
+        if (!WriteReg8(0x59, 0x00)) {
+            return false;
+        }
+
+        constexpr size_t kChunk = 32;
+        uint8_t payload[1 + kChunk];
+        for (size_t idx = 0; idx < sizeof(bmi270_config_file); idx += kChunk) {
+            uint8_t addr[2] = {
+                static_cast<uint8_t>((idx >> 1) & 0x0F),
+                static_cast<uint8_t>((idx >> 5) & 0xFF),
+            };
+            if (!WriteReg(0x5B, addr, 2)) {
+                ESP_LOGW(TAG, "BMI270 config addr write failed at %u", static_cast<unsigned>(idx));
+                return false;
+            }
+            const size_t n = std::min(kChunk, sizeof(bmi270_config_file) - idx);
+            payload[0] = 0x5E;
+            std::memcpy(payload + 1, bmi270_config_file + idx, n);
+            if (i2c_master_transmit(dev_, payload, 1 + n, 200) != ESP_OK) {
+                ESP_LOGW(TAG, "BMI270 config chunk failed at %u", static_cast<unsigned>(idx));
+                return false;
+            }
+        }
+
+        if (!WriteReg8(0x59, 0x01)) {
+            return false;
+        }
+
+        uint8_t status = 0;
+        for (int i = 0; i < 50; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            if (ReadReg(0x21, &status, 1) && (status & 0x0F) == 0x01) {
+                break;
+            }
+        }
+        if ((status & 0x0F) != 0x01) {
+            ESP_LOGW(TAG, "BMI270 internal status timeout: 0x%02x", status);
+            return false;
+        }
+
+        WriteReg8(0x7D, 0x0E);  // ACC + GYR + TEMP enable
+        WriteReg8(0x40, 0xA8);  // ACC_CONF: 100Hz, normal filter, perf=1
+        WriteReg8(0x41, 0x02);  // ACC_RANGE: +/-8g (4096 LSB/g)
+        vTaskDelay(pdMS_TO_TICKS(15));
+
+        ready_ = true;
+        float ax = 0.0f, ay = 0.0f, az = 0.0f;
+        ReadAccel(ax, ay, az);
+        ESP_LOGI(TAG, "BMI270 initialized OK (status=0x%02x, a=%.2f,%.2f,%.2f)", status, ax, ay, az);
+        return true;
+    }
+
+    bool IsReady() const { return ready_; }
+
+    bool ReadAccel(float& ax, float& ay, float& az) const {
+        if (!ready_ || dev_ == nullptr) {
+            return false;
+        }
+        uint8_t buf[6] = {};
+        if (!ReadReg(0x0C, buf, sizeof(buf))) {
+            return false;
+        }
+        const int16_t raw_x = static_cast<int16_t>((buf[1] << 8) | buf[0]);
+        const int16_t raw_y = static_cast<int16_t>((buf[3] << 8) | buf[2]);
+        const int16_t raw_z = static_cast<int16_t>((buf[5] << 8) | buf[4]);
+        constexpr float kScale = 1.0f / 4096.0f;
+        const float rx = raw_x * kScale;
+        const float ry = raw_y * kScale;
+        const float rz = raw_z * kScale;
+        // Chain Captain axis orientation from M5Unified: X=-Y, Y=-X, Z=-Z
+        ax = -ry;
+        ay = -rx;
+        az = -rz;
+        return true;
+    }
+
+private:
+    bool WriteReg(uint8_t reg, const uint8_t* data, size_t len) const {
+        uint8_t buf[8];
+        if (dev_ == nullptr || len + 1 > sizeof(buf)) {
+            return false;
+        }
+        buf[0] = reg;
+        std::memcpy(buf + 1, data, len);
+        return i2c_master_transmit(dev_, buf, 1 + len, 100) == ESP_OK;
+    }
+
+    bool WriteReg8(uint8_t reg, uint8_t val) const {
+        return WriteReg(reg, &val, 1);
+    }
+
+    bool ReadReg(uint8_t reg, uint8_t* data, size_t len) const {
+        if (dev_ == nullptr) {
+            return false;
+        }
+        return i2c_master_transmit_receive(dev_, &reg, 1, data, len, 100) == ESP_OK;
+    }
+
+    i2c_master_dev_handle_t dev_ = nullptr;
+    bool ready_ = false;
+};
 
 // HSD015BPN2-A0 240x240 panel with JD9853A controller.
 // Initialization values are aligned with M5GFX Panel_JD9853.
@@ -209,7 +344,111 @@ public:
         BuildCurtainPage(screen);
         BuildClockPage(screen);
         BuildPomodoroPage(screen);
+        BuildAquariumEffects(screen);
         ApplyOverlayTheme();
+    }
+
+    void SetDisplayRotation(int rot) {
+        if (panel_ == nullptr) {
+            return;
+        }
+        rot = ((rot % 4) + 4) % 4;
+        struct RotCfg {
+            bool swap_xy;
+            bool mirror_x;
+            bool mirror_y;
+            int gap_x;
+            int gap_y;
+        };
+        static constexpr RotCfg kRotCfg[4] = {
+            {false, true,  true,  0,  80},  // rot 0: portrait upright
+            {true,  false, true,  80, 0},   // rot 1: 90 deg CW
+            {false, false, false, 0,  0},   // rot 2: 180 deg inverted
+            {true,  true,  false, 0,  0},   // rot 3: 270 deg CW
+        };
+        const auto& cfg = kRotCfg[rot];
+        DisplayLockGuard lock(this);
+        esp_lcd_panel_swap_xy(panel_, cfg.swap_xy);
+        esp_lcd_panel_mirror(panel_, cfg.mirror_x, cfg.mirror_y);
+        esp_lcd_panel_set_gap(panel_, cfg.gap_x, cfg.gap_y);
+        if (setup_ui_called_) {
+            lv_obj_invalidate(lv_screen_active());
+        }
+    }
+
+    void UpdateFishPhysics(float fish_x, float fish_y, float gx, float gy,
+                           bool dizzy_active, float dizzy_phase, bool burst_bubbles) {
+        if (!setup_ui_called_ || active_page_ != AppPage::kAssistant || in_power_save_) {
+            return;
+        }
+        DisplayLockGuard lock(this);
+        const int32_t fx = std::clamp(static_cast<int32_t>(std::lround(fish_x)), -26, 26);
+        const int32_t fy = std::clamp(static_cast<int32_t>(std::lround(fish_y)), -20, 20);
+        if (emoji_box_ != nullptr) {
+            lv_obj_align(emoji_box_, LV_ALIGN_CENTER, fx, fy);
+        }
+
+        // Normalize buoyant direction opposite to screen-local gravity (gx, gy)
+        float bx = -gx;
+        float by = -gy;
+        const float mag = std::sqrt(bx * bx + by * by);
+        if (mag > 0.15f) {
+            bx /= mag;
+            by /= mag;
+        } else {
+            bx = 0.0f;
+            by = -1.0f;
+        }
+        // Perpendicular vector for subtle sinusoidal underwater sway
+        const float px = -by;
+        const float py = bx;
+
+        for (int i = 0; i < kNumBubbles; ++i) {
+            auto& b = bubble_state_[i];
+            if (burst_bubbles && (i % 2 == 0)) {
+                b.x = 120.0f + fx + static_cast<float>((i - 2) * 9);
+                b.y = 120.0f + fy - 6.0f;
+                b.boost = 2.6f;
+            } else {
+                b.boost *= 0.90f;
+            }
+            const float speed = b.base_speed * (1.0f + b.boost);
+            const float sway = std::sin(dizzy_phase * 0.7f + b.phase) * 0.45f;
+            b.x += bx * speed + px * sway;
+            b.y += by * speed + py * sway;
+
+            if (b.x < -14.0f || b.x > 254.0f || b.y < -14.0f || b.y > 254.0f) {
+                const float lane = static_cast<float>((i - 2) * 34) + std::sin(b.phase * 2.3f) * 14.0f;
+                b.x = 120.0f - bx * 116.0f + px * lane;
+                b.y = 120.0f - by * 116.0f + py * lane;
+                b.boost = 0.0f;
+            }
+            if (bubbles_[i] != nullptr) {
+                lv_obj_remove_flag(bubbles_[i], LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_pos(bubbles_[i],
+                               static_cast<int32_t>(std::lround(b.x)) - b.radius,
+                               static_cast<int32_t>(std::lround(b.y)) - b.radius);
+            }
+        }
+
+        for (int i = 0; i < 3; ++i) {
+            if (dizzy_stars_[i] == nullptr) {
+                continue;
+            }
+            if (!dizzy_active) {
+                lv_obj_add_flag(dizzy_stars_[i], LV_OBJ_FLAG_HIDDEN);
+                continue;
+            }
+            const float ang = dizzy_phase + static_cast<float>(i) * 2.0943951f;
+            const float sx = 120.0f + static_cast<float>(fx) + std::cos(ang) * 36.0f;
+            const float sy = 120.0f + static_cast<float>(fy) - 44.0f + std::sin(ang) * 11.0f;
+            const int32_t half = (9 - i * 2) / 2;
+            lv_obj_set_pos(dizzy_stars_[i],
+                           static_cast<int32_t>(std::lround(sx)) - half,
+                           static_cast<int32_t>(std::lround(sy)) - half);
+            lv_obj_remove_flag(dizzy_stars_[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(dizzy_stars_[i]);
+        }
     }
 
     void SetTheme(Theme* theme) override {
@@ -243,10 +482,17 @@ public:
         DisplayLockGuard lock(this);
         if (on && active_page_ == AppPage::kAssistant) {
             RefreshSleepClockLocked();
+            HideAquariumEffectsLocked();
+            if (emoji_box_ != nullptr) {
+                lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
+            }
             lv_obj_remove_flag(sleep_clock_box_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(sleep_clock_box_);
         } else {
             lv_obj_add_flag(sleep_clock_box_, LV_OBJ_FLAG_HIDDEN);
+            if (!on && active_page_ == AppPage::kAssistant) {
+                ShowBubblesLocked();
+            }
         }
     }
 
@@ -294,8 +540,14 @@ public:
             case AppPage::kAssistant: target = nullptr; break;
         }
         if (target != nullptr) {
+            HideAquariumEffectsLocked();
+            if (emoji_box_ != nullptr) {
+                lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
+            }
             lv_obj_remove_flag(target, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(target);
+        } else if (!in_power_save_) {
+            ShowBubblesLocked();
         }
     }
 
@@ -1084,6 +1336,92 @@ private:
     lv_obj_t* pomo_state_label_ = nullptr;
     lv_obj_t* pomo_hint_label_ = nullptr;
 
+    void BuildAquariumEffects(lv_obj_t* screen) {
+        static constexpr int32_t kRadii[kNumBubbles] = {3, 4, 5, 3, 5, 2};
+        static constexpr float kSpeeds[kNumBubbles] = {0.75f, 1.05f, 1.25f, 0.90f, 1.35f, 0.80f};
+        for (int i = 0; i < kNumBubbles; ++i) {
+            bubble_state_[i] = {
+                32.0f + static_cast<float>(i * 36),
+                210.0f - static_cast<float>((i * 37) % 160),
+                kSpeeds[i],
+                0.0f,
+                static_cast<float>(i) * 1.15f,
+                kRadii[i],
+            };
+            lv_obj_t* b = lv_obj_create(screen);
+            const int32_t d = kRadii[i] * 2;
+            lv_obj_set_size(b, d, d);
+            lv_obj_set_style_radius(b, kRadii[i], 0);
+            lv_obj_set_style_bg_color(b, lv_color_hex(0x7DD3FC), 0);
+            lv_obj_set_style_bg_opa(b, LV_OPA_20, 0);
+            lv_obj_set_style_border_width(b, 1, 0);
+            lv_obj_set_style_border_color(b, lv_color_hex(0xBAE6FD), 0);
+            lv_obj_set_style_border_opa(b, LV_OPA_50, 0);
+            lv_obj_set_style_pad_all(b, 0, 0);
+            lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_scrollbar_mode(b, LV_SCROLLBAR_MODE_OFF);
+            lv_obj_set_pos(b,
+                           static_cast<int32_t>(bubble_state_[i].x) - kRadii[i],
+                           static_cast<int32_t>(bubble_state_[i].y) - kRadii[i]);
+            // Keep bubbles above container_ background but behind emoji/bars/app pages
+            lv_obj_move_background(b);
+            bubbles_[i] = b;
+        }
+        if (container_ != nullptr) {
+            lv_obj_move_background(container_);
+        }
+
+        for (int i = 0; i < 3; ++i) {
+            lv_obj_t* s = lv_obj_create(screen);
+            const int32_t sz = 9 - i * 2;
+            lv_obj_set_size(s, sz, sz);
+            lv_obj_set_style_radius(s, sz / 2, 0);
+            lv_obj_set_style_bg_color(s, lv_color_hex(i == 0 ? 0xFACC15 : 0xFEF08A), 0);
+            lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(s, 1, 0);
+            lv_obj_set_style_border_color(s, lv_color_hex(0xFFFFFF), 0);
+            lv_obj_set_style_pad_all(s, 0, 0);
+            lv_obj_remove_flag(s, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_scrollbar_mode(s, LV_SCROLLBAR_MODE_OFF);
+            lv_obj_add_flag(s, LV_OBJ_FLAG_HIDDEN);
+            dizzy_stars_[i] = s;
+        }
+    }
+
+    void ShowBubblesLocked() {
+        for (int i = 0; i < kNumBubbles; ++i) {
+            if (bubbles_[i] != nullptr) {
+                lv_obj_remove_flag(bubbles_[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+
+    void HideAquariumEffectsLocked() {
+        for (int i = 0; i < kNumBubbles; ++i) {
+            if (bubbles_[i] != nullptr) {
+                lv_obj_add_flag(bubbles_[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (dizzy_stars_[i] != nullptr) {
+                lv_obj_add_flag(dizzy_stars_[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+
+    static constexpr int kNumBubbles = 6;
+    struct BubbleState {
+        float x;
+        float y;
+        float base_speed;
+        float boost;
+        float phase;
+        int32_t radius;
+    };
+    lv_obj_t* bubbles_[kNumBubbles] = {};
+    BubbleState bubble_state_[kNumBubbles] = {};
+    lv_obj_t* dizzy_stars_[3] = {};
+
     AppPage active_page_ = AppPage::kAssistant;
     bool in_power_save_ = false;
     esp_timer_handle_t vol_hud_timer_ = nullptr;
@@ -1127,6 +1465,32 @@ private:
     bool pomo_finished_ = false;
     int launcher_tick_count_ = 0;
     esp_timer_handle_t app_tick_timer_ = nullptr;
+    esp_timer_handle_t imu_timer_ = nullptr;
+    std::atomic<bool> imu_tick_pending_{false};
+    Bmi270Driver bmi270_;
+    int current_rot_ = 0;
+    int cand_rot_ = -1;
+    int cand_rot_ticks_ = 0;
+    bool face_down_ = false;
+    int face_down_ticks_ = 0;
+    int face_up_ticks_ = 0;
+    uint8_t saved_face_down_brightness_ = 75;
+    bool lp_init_ = false;
+    float lp_gx_ = 0.0f;
+    float lp_gy_ = 1.0f;
+    float lp_gz_ = 0.0f;
+    float fish_x_ = 0.0f;
+    float fish_y_ = 0.0f;
+    float fish_vx_ = 0.0f;
+    float fish_vy_ = 0.0f;
+    float shake_energy_ = 0.0f;
+    float dizzy_phase_ = 0.0f;
+    bool dizzy_active_ = false;
+    bool dizzy_stage2_ = false;
+    int64_t dizzy_until_us_ = 0;
+    int64_t last_jostle_us_ = 0;
+    int64_t mood_recover_at_us_ = 0;
+    uint32_t shake_msg_seq_ = 0;
     i2c_master_bus_handle_t i2c_bus_;
     M5PM1 pmic_;
     M5IOE1 ioe_;
@@ -1199,6 +1563,9 @@ private:
         pmic_.setBoostEnable(true);
         // charge enable
         pmic_.setChargeEnable(true);
+        // Enable 3.3V LDO rail for BMI270 IMU
+        pmic_.setLdoEnable(true);
+        vTaskDelay(pdMS_TO_TICKS(20));
         // charge state
         pmic_.gpioSetMode(PMIC_PIN_CHARGE_STATE, M5PM1_GPIO_MODE_INPUT);
 
@@ -1511,6 +1878,222 @@ private:
         }
     }
 
+    void TriggerTemporaryMood(const char* emotion, const char* note, int duration_ms) {
+        if (display_ == nullptr) {
+            return;
+        }
+        if (emotion != nullptr) {
+            display_->SetEmotion(emotion);
+        }
+        if (note != nullptr) {
+            display_->ShowNotification(note, std::max(duration_ms, 2000));
+        }
+        mood_recover_at_us_ = esp_timer_get_time() + static_cast<int64_t>(duration_ms) * 1000;
+    }
+
+    void OnImuTick() {
+        imu_tick_pending_ = false;
+        if (!bmi270_.IsReady() || display_ == nullptr) {
+            return;
+        }
+        float ax = 0.0f, ay = 0.0f, az = 0.0f;
+        if (!bmi270_.ReadAccel(ax, ay, az)) {
+            return;
+        }
+        const int64_t now_us = esp_timer_get_time();
+        auto& app = Application::GetInstance();
+        const auto dev_state = app.GetDeviceState();
+
+        // 1. Flip face-down hush / dim
+        if (!face_down_) {
+            if (az < -0.82f) {
+                if (++face_down_ticks_ >= 20) {
+                    face_down_ = true;
+                    face_down_ticks_ = 0;
+                    face_up_ticks_ = 0;
+                    if (dev_state == kDeviceStateSpeaking) {
+                        app.AbortSpeaking(kAbortReasonNone);
+                    }
+                    if (backlight_ != nullptr) {
+                        saved_face_down_brightness_ = backlight_->brightness();
+                        backlight_->SetBrightness(5);
+                    }
+                    if (active_page_ == AppPage::kAssistant && dev_state == kDeviceStateIdle) {
+                        display_->SetEmotion("sleepy");
+                        mood_recover_at_us_ = 0;
+                    }
+                }
+            } else {
+                face_down_ticks_ = 0;
+            }
+        } else {
+            if (az > -0.35f) {
+                if (++face_up_ticks_ >= 5) {
+                    face_down_ = false;
+                    face_up_ticks_ = 0;
+                    face_down_ticks_ = 0;
+                    if (power_save_timer_ != nullptr) {
+                        power_save_timer_->WakeUp();
+                    }
+                    if (backlight_ != nullptr) {
+                        backlight_->SetBrightness(saved_face_down_brightness_);
+                    }
+                    if (active_page_ == AppPage::kAssistant && dev_state == kDeviceStateIdle) {
+                        TriggerTemporaryMood("happy", "欢迎回来~", 2200);
+                    }
+                }
+            } else {
+                face_up_ticks_ = 0;
+            }
+        }
+
+        // 2. 4-way auto-rotation
+        if (std::fabs(az) <= 0.75f) {
+            int new_cand = -1;
+            if (ay > 0.68f && std::fabs(ay) > std::fabs(ax) + 0.15f) {
+                new_cand = 0;
+            } else if (ax > 0.68f && std::fabs(ax) > std::fabs(ay) + 0.15f) {
+                new_cand = 1;
+            } else if (ay < -0.68f && std::fabs(ay) > std::fabs(ax) + 0.15f) {
+                new_cand = 2;
+            } else if (ax < -0.68f && std::fabs(ax) > std::fabs(ay) + 0.15f) {
+                new_cand = 3;
+            }
+            if (new_cand != -1 && new_cand != current_rot_) {
+                if (new_cand == cand_rot_) {
+                    if (++cand_rot_ticks_ >= 9) {
+                        current_rot_ = new_cand;
+                        cand_rot_ = -1;
+                        cand_rot_ticks_ = 0;
+                        display_->SetDisplayRotation(current_rot_);
+                        if (!face_down_ && power_save_timer_ != nullptr) {
+                            power_save_timer_->WakeUp();
+                        }
+                        if (active_page_ == AppPage::kAssistant && !face_down_ && dev_state == kDeviceStateIdle) {
+                            fish_vy_ = -5.5f;
+                            if (!dizzy_active_) {
+                                TriggerTemporaryMood("winking", nullptr, 2200);
+                            }
+                        }
+                    }
+                } else {
+                    cand_rot_ = new_cand;
+                    cand_rot_ticks_ = 1;
+                }
+            } else {
+                cand_rot_ = -1;
+                cand_rot_ticks_ = 0;
+            }
+        } else {
+            cand_rot_ = -1;
+            cand_rot_ticks_ = 0;
+        }
+
+        // 3. Map accel (ax, ay) into screen-local gravity (gx, gy)
+        float gx = 0.0f, gy = 1.0f;
+        switch (current_rot_) {
+            case 0: gx = -ax; gy =  ay; break;
+            case 1: gx =  ay; gy =  ax; break;
+            case 2: gx =  ax; gy = -ay; break;
+            case 3: gx = -ay; gy = -ax; break;
+        }
+        if (!lp_init_) {
+            lp_gx_ = gx;
+            lp_gy_ = gy;
+            lp_gz_ = az;
+            lp_init_ = true;
+        } else {
+            constexpr float kAlpha = 0.18f;
+            lp_gx_ += (gx - lp_gx_) * kAlpha;
+            lp_gy_ += (gy - lp_gy_) * kAlpha;
+            lp_gz_ += (az - lp_gz_) * kAlpha;
+        }
+        const float dx = gx - lp_gx_;
+        const float dy = gy - lp_gy_;
+        const float dz = az - lp_gz_;
+        const float dyn = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+        // 4. Underwater spring-damper physics for the fatfish
+        const float tx = std::clamp(lp_gx_ * 20.0f, -20.0f, 20.0f);
+        const float ty = std::clamp((lp_gy_ - 1.0f) * 14.0f, -14.0f, 14.0f);
+        fish_vx_ = (fish_vx_ + (tx - fish_x_) * 0.14f - dx * 15.0f) * 0.80f;
+        fish_vy_ = (fish_vy_ + (ty - fish_y_) * 0.14f - dy * 15.0f) * 0.80f;
+        fish_x_ += fish_vx_;
+        fish_y_ += fish_vy_;
+        if (fish_x_ > 26.0f) { fish_x_ = 26.0f; fish_vx_ *= -0.55f; }
+        else if (fish_x_ < -26.0f) { fish_x_ = -26.0f; fish_vx_ *= -0.55f; }
+        if (fish_y_ > 20.0f) { fish_y_ = 20.0f; fish_vy_ *= -0.55f; }
+        else if (fish_y_ < -20.0f) { fish_y_ = -20.0f; fish_vy_ *= -0.55f; }
+
+        // 5. Shake energy & multi-stage reactions
+        shake_energy_ = shake_energy_ * 0.90f + (dyn > 0.45f ? dyn : 0.0f);
+        dizzy_phase_ += dizzy_active_ ? 0.24f : 0.08f;
+        bool burst_bubbles = false;
+
+        if (dyn > 0.65f && !face_down_ && power_save_timer_ != nullptr) {
+            power_save_timer_->WakeUp();
+        }
+
+        if (active_page_ == AppPage::kAssistant && !face_down_ && dev_state == kDeviceStateIdle) {
+            if (!dizzy_active_ && shake_energy_ > 4.2f) {
+                dizzy_active_ = true;
+                dizzy_stage2_ = false;
+                dizzy_until_us_ = now_us + 4800LL * 1000LL;
+                last_jostle_us_ = now_us;
+                burst_bubbles = true;
+                if (power_save_timer_ != nullptr) {
+                    power_save_timer_->WakeUp();
+                }
+                app.PlaySound(Lang::Sounds::OGG_POPUP);
+                static const char* const kDizzyMsgs[] = {
+                    "晕了晕了…天旋地转！",
+                    "停停停！要吐泡泡了…",
+                    "再摇我就变蓝鱼丸了！",
+                    "深海罗盘转晕啦…",
+                };
+                const char* msg = kDizzyMsgs[(shake_msg_seq_++) % 4];
+                display_->SetEmotion("shocked");
+                display_->ShowNotification(msg, 4500);
+                mood_recover_at_us_ = 0;
+            } else if (dizzy_active_) {
+                if (now_us >= dizzy_until_us_) {
+                    dizzy_active_ = false;
+                    shake_energy_ *= 0.2f;
+                    TriggerTemporaryMood((shake_msg_seq_ & 1) ? "relaxed" : "embarrassed",
+                                         "呼…终于稳下来了", 2200);
+                } else if (!dizzy_stage2_ && now_us >= dizzy_until_us_ - 3700LL * 1000LL) {
+                    dizzy_stage2_ = true;
+                    display_->SetEmotion((shake_msg_seq_ & 1) ? "silly" : "confused");
+                }
+            } else if (dyn > 0.55f && (now_us - last_jostle_us_) >= 1800LL * 1000LL) {
+                last_jostle_us_ = now_us;
+                burst_bubbles = true;
+                if (power_save_timer_ != nullptr) {
+                    power_save_timer_->WakeUp();
+                }
+                static const char* const kJostleEmotions[] = {"surprised", "funny", "winking"};
+                static const char* const kJostleMsgs[] = {
+                    "哎呀！水缸晃起来啦~",
+                    "起浪啦！冲浪大肥鱼！",
+                    "别晃啦，鱼鳍要打结了",
+                    "摇我干嘛，要聊喊小P~",
+                };
+                const uint32_t seq = shake_msg_seq_++;
+                TriggerTemporaryMood(kJostleEmotions[seq % 3], kJostleMsgs[seq % 4], 2600);
+            } else if (mood_recover_at_us_ > 0 && now_us >= mood_recover_at_us_) {
+                mood_recover_at_us_ = 0;
+                display_->SetEmotion("neutral");
+            }
+        } else if (dizzy_active_ && now_us >= dizzy_until_us_) {
+            dizzy_active_ = false;
+        }
+
+        if (active_page_ == AppPage::kAssistant) {
+            display_->UpdateFishPhysics(fish_x_, fish_y_, lp_gx_, lp_gy_,
+                                        dizzy_active_, dizzy_phase_, burst_bubbles);
+        }
+    }
+
     void InitializePowerSaveTimer() {
         const esp_timer_create_args_t tick_args = {
             .callback = [](void* arg) {
@@ -1525,6 +2108,25 @@ private:
         };
         ESP_ERROR_CHECK(esp_timer_create(&tick_args, &app_tick_timer_));
         ESP_ERROR_CHECK(esp_timer_start_periodic(app_tick_timer_, 1000 * 1000));
+
+        if (bmi270_.IsReady()) {
+            const esp_timer_create_args_t imu_args = {
+                .callback = [](void* arg) {
+                    auto* self = static_cast<M5StackChainCaptainBoard*>(arg);
+                    if (!self->imu_tick_pending_.exchange(true)) {
+                        Application::GetInstance().Schedule([self]() {
+                            self->OnImuTick();
+                        });
+                    }
+                },
+                .arg = this,
+                .dispatch_method = ESP_TIMER_TASK,
+                .name = "imu_tick_timer",
+                .skip_unhandled_events = true,
+            };
+            ESP_ERROR_CHECK(esp_timer_create(&imu_args, &imu_timer_));
+            ESP_ERROR_CHECK(esp_timer_start_periodic(imu_timer_, 40 * 1000));
+        }
 
         power_save_timer_ = new PowerSaveTimer(-1, 60, -1);
         power_save_timer_->OnEnterSleepMode([this]() {
@@ -1796,6 +2398,9 @@ public:
           display_(nullptr),
           i2c_bus_(nullptr) {
         InitializeI2c();
+        if (!bmi270_.Initialize(i2c_bus_)) {
+            ESP_LOGW(TAG, "BMI270 unavailable, IMU features disabled");
+        }
         backlight_ = new M5Ioe1Backlight(ioe_);
         InitializeSpi();
         InitializeLcdDisplay();
