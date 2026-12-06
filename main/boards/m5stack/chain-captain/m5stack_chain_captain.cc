@@ -247,7 +247,7 @@ protected:
             return;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        ioe_.setPwmDuty(M5IOE1_PWM_CH3, brightness, false, true);
+        ioe_.setPwmDuty(M5IOE1_PWM_CH3, brightness, false, brightness > 0);
     }
 
 private:
@@ -362,6 +362,17 @@ public:
         BuildPomodoroPage(screen);
         BuildAquariumEffects(screen);
         ApplyOverlayTheme();
+    }
+
+    void SetPanelDisplayOn(bool on) {
+        if (panel_ == nullptr) {
+            return;
+        }
+        DisplayLockGuard lock(this);
+        esp_lcd_panel_disp_on_off(panel_, on);
+        if (on && setup_ui_called_) {
+            lv_obj_invalidate(lv_screen_active());
+        }
     }
 
     void SetDisplayRotation(int rot) {
@@ -1482,6 +1493,7 @@ private:
     int launcher_tick_count_ = 0;
     esp_timer_handle_t app_tick_timer_ = nullptr;
     esp_timer_handle_t imu_timer_ = nullptr;
+    esp_timer_handle_t screen_off_timer_ = nullptr;
     std::atomic<bool> imu_tick_pending_{false};
     Bmi270Driver bmi270_;
     int current_rot_ = 0;
@@ -1490,7 +1502,7 @@ private:
     bool face_down_ = false;
     int face_down_ticks_ = 0;
     int face_up_ticks_ = 0;
-    uint8_t saved_face_down_brightness_ = 75;
+    std::atomic<bool> screen_off_{false};
     bool lp_init_ = false;
     float lp_gx_ = 0.0f;
     float lp_gy_ = 1.0f;
@@ -1864,6 +1876,49 @@ private:
         }
     }
 
+    void StopScreenOffTimer() {
+        if (screen_off_timer_ != nullptr) {
+            esp_timer_stop(screen_off_timer_);
+        }
+    }
+
+    void EnterScreenOff() {
+        StopScreenOffTimer();
+        if (screen_off_.exchange(true)) {
+            return;
+        }
+        if (backlight_ != nullptr) {
+            backlight_->SetBrightness(0);
+        }
+        if (display_ != nullptr) {
+            display_->SetPowerSaveMode(true);
+            display_->SetPanelDisplayOn(false);
+        }
+    }
+
+    bool ExitScreenOff() {
+        StopScreenOffTimer();
+        if (!screen_off_.exchange(false)) {
+            return false;
+        }
+        if (display_ != nullptr) {
+            display_->SetPanelDisplayOn(true);
+            display_->SetPowerSaveMode(false);
+        }
+        if (backlight_ != nullptr) {
+            backlight_->RestoreBrightness();
+        }
+        return true;
+    }
+
+    bool HandleButtonWake() {
+        const bool woke_from_off = ExitScreenOff();
+        if (power_save_timer_ != nullptr) {
+            power_save_timer_->WakeUp();
+        }
+        return woke_from_off;
+    }
+
     void OnAppTick() {
         if (pomo_running_) {
             if (pomo_remaining_sec_ > 0) {
@@ -1875,6 +1930,7 @@ private:
                 if (GetPomoPreset(pomo_preset_idx_).is_focus) {
                     ++pomo_completed_;
                 }
+                ExitScreenOff();
                 if (power_save_timer_ != nullptr) {
                     power_save_timer_->WakeUp();
                 }
@@ -1883,15 +1939,17 @@ private:
                     display_->ShowNotification("专注计时完成!");
                 }
             }
-            if (active_page_ == AppPage::kPomodoro) {
+            if (!screen_off_.load() && active_page_ == AppPage::kPomodoro) {
                 RefreshPomodoroUI();
             }
         }
-        if (active_page_ == AppPage::kClock) {
-            RefreshClockUI();
-        } else if (active_page_ == AppPage::kLauncher) {
-            if ((launcher_tick_count_++ % 5) == 0) {
-                RefreshLauncherBar();
+        if (!screen_off_.load()) {
+            if (active_page_ == AppPage::kClock) {
+                RefreshClockUI();
+            } else if (active_page_ == AppPage::kLauncher) {
+                if ((launcher_tick_count_++ % 5) == 0) {
+                    RefreshLauncherBar();
+                }
             }
         }
     }
@@ -1932,14 +1990,11 @@ private:
                     if (dev_state == kDeviceStateSpeaking) {
                         app.AbortSpeaking(kAbortReasonNone);
                     }
-                    if (backlight_ != nullptr) {
-                        saved_face_down_brightness_ = backlight_->brightness();
-                        backlight_->SetBrightness(5);
-                    }
                     if (active_page_ == AppPage::kAssistant && dev_state == kDeviceStateIdle) {
                         display_->SetEmotion("sleepy");
                         mood_recover_at_us_ = 0;
                     }
+                    EnterScreenOff();
                 }
             } else {
                 face_down_ticks_ = 0;
@@ -1950,11 +2005,9 @@ private:
                     face_down_ = false;
                     face_up_ticks_ = 0;
                     face_down_ticks_ = 0;
+                    ExitScreenOff();
                     if (power_save_timer_ != nullptr) {
                         power_save_timer_->WakeUp();
-                    }
-                    if (backlight_ != nullptr) {
-                        backlight_->SetBrightness(saved_face_down_brightness_);
                     }
                     if (active_page_ == AppPage::kAssistant && dev_state == kDeviceStateIdle) {
                         TriggerTemporaryMood("happy", "欢迎回来~", 2200);
@@ -2064,8 +2117,12 @@ private:
         dizzy_phase_ += dizzy_active_ ? 0.24f : 0.08f;
         bool burst_bubbles = false;
 
-        if (shake_g > 0.85f && !face_down_ && power_save_timer_ != nullptr) {
-            power_save_timer_->WakeUp();
+        const float wake_thresh = screen_off_.load() ? 0.65f : 0.85f;
+        if (shake_g > wake_thresh && !face_down_) {
+            ExitScreenOff();
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
         }
 
         if (active_page_ == AppPage::kAssistant && !face_down_ && dev_state == kDeviceStateIdle) {
@@ -2126,7 +2183,7 @@ private:
             dizzy_active_ = false;
         }
 
-        if (active_page_ == AppPage::kAssistant) {
+        if (active_page_ == AppPage::kAssistant && !screen_off_.load()) {
             display_->UpdateFishPhysics(fish_x_, fish_y_, lp_gx_, lp_gy_,
                                         dizzy_active_, dizzy_phase_, burst_bubbles);
         }
@@ -2166,17 +2223,44 @@ private:
             ESP_ERROR_CHECK(esp_timer_start_periodic(imu_timer_, 40 * 1000));
         }
 
+        const esp_timer_create_args_t screen_off_args = {
+            .callback = [](void* arg) {
+                Application::GetInstance().Schedule([self = static_cast<M5StackChainCaptainBoard*>(arg)]() {
+                    if (!self->screen_off_.load() &&
+                        Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                        self->EnterScreenOff();
+                    }
+                });
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "screen_off_timer",
+            .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&screen_off_args, &screen_off_timer_));
+
         power_save_timer_ = new PowerSaveTimer(-1, 60, -1);
         power_save_timer_->OnEnterSleepMode([this]() {
+            if (face_down_ || screen_off_.load()) {
+                return;
+            }
             GetDisplay()->SetPowerSaveMode(true);
             if (backlight_ != nullptr) {
                 backlight_->SetBrightness(15);
             }
+            if (screen_off_timer_ != nullptr) {
+                esp_timer_stop(screen_off_timer_);
+                ESP_ERROR_CHECK(esp_timer_start_once(screen_off_timer_, 120LL * 1000LL * 1000LL));
+            }
         });
         power_save_timer_->OnExitSleepMode([this]() {
-            GetDisplay()->SetPowerSaveMode(false);
-            if (backlight_ != nullptr) {
-                backlight_->RestoreBrightness();
+            StopScreenOffTimer();
+            const bool was_off = ExitScreenOff();
+            if (!was_off) {
+                GetDisplay()->SetPowerSaveMode(false);
+                if (backlight_ != nullptr) {
+                    backlight_->RestoreBrightness();
+                }
             }
         });
         power_save_timer_->SetEnabled(true);
@@ -2184,8 +2268,9 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnLongPress([this]() {
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->WakeUp();
+            const bool woke_from_off = HandleButtonWake();
+            if (woke_from_off && active_page_ != AppPage::kAssistant) {
+                return;
             }
             switch (active_page_) {
                 case AppPage::kAssistant:
@@ -2222,8 +2307,8 @@ private:
         });
 
         boot_button_.OnClick([this]() {
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->WakeUp();
+            if (HandleButtonWake()) {
+                return;
             }
             switch (active_page_) {
                 case AppPage::kLauncher:
@@ -2266,8 +2351,8 @@ private:
         });
 
         boot_button_.OnDoubleClick([this]() {
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->WakeUp();
+            if (HandleButtonWake()) {
+                return;
             }
             if (active_page_ == AppPage::kLauncher) {
                 SwitchToPage(last_app_page_);
@@ -2278,8 +2363,8 @@ private:
         });
 
         volume_up_button_.OnClick([this]() {
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->WakeUp();
+            if (HandleButtonWake()) {
+                return;
             }
             switch (active_page_) {
                 case AppPage::kLauncher:
@@ -2328,8 +2413,8 @@ private:
         });
 
         volume_up_button_.OnDoubleClick([this]() {
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->WakeUp();
+            if (HandleButtonWake()) {
+                return;
             }
             if (active_page_ != AppPage::kAssistant || backlight_ == nullptr) {
                 return;
@@ -2348,8 +2433,8 @@ private:
         });
 
         volume_up_button_.OnLongPress([this]() {
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->WakeUp();
+            if (HandleButtonWake()) {
+                return;
             }
             if (active_page_ == AppPage::kCurtain) {
                 return;
@@ -2358,8 +2443,8 @@ private:
         });
 
         volume_down_button_.OnClick([this]() {
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->WakeUp();
+            if (HandleButtonWake()) {
+                return;
             }
             switch (active_page_) {
                 case AppPage::kLauncher:
@@ -2408,8 +2493,8 @@ private:
         });
 
         volume_down_button_.OnLongPress([this]() {
-            if (power_save_timer_ != nullptr) {
-                power_save_timer_->WakeUp();
+            if (HandleButtonWake()) {
+                return;
             }
             if (active_page_ != AppPage::kAssistant) {
                 return;
@@ -2443,6 +2528,7 @@ public:
         InitializeSpi();
         InitializeLcdDisplay();
         display_->SetVoiceWakeCallback([this]() {
+            ExitScreenOff();
             if (power_save_timer_ != nullptr) {
                 power_save_timer_->WakeUp();
             }
@@ -2482,8 +2568,11 @@ public:
     }
 
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
-        if (level == PowerSaveLevel::PERFORMANCE && power_save_timer_ != nullptr) {
-            power_save_timer_->WakeUp();
+        if (level == PowerSaveLevel::PERFORMANCE) {
+            ExitScreenOff();
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
         }
         WifiBoard::SetPowerSaveLevel(level);
     }
