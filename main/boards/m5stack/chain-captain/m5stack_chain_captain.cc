@@ -59,16 +59,27 @@ public:
         }
 
         if (!WriteReg8(0x7E, 0xB6)) {
+            ESP_LOGW(TAG, "BMI270 soft reset write failed");
             return false;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        DelayMs(20);
+
+        uint8_t pwr_conf = 0;
+        for (int i = 0; i < 10; ++i) {
+            if (ReadReg(0x7C, &pwr_conf, 1) && pwr_conf != 0) {
+                break;
+            }
+            DelayMs(10);
+        }
 
         if (!WriteReg8(0x7C, 0x00)) {
+            ESP_LOGW(TAG, "BMI270 PWR_CONF write failed (prev=0x%02x)", pwr_conf);
             return false;
         }
-        vTaskDelay(pdMS_TO_TICKS(2));
+        DelayMs(10);
 
         if (!WriteReg8(0x59, 0x00)) {
+            ESP_LOGW(TAG, "BMI270 INIT_CTRL=0 write failed");
             return false;
         }
 
@@ -93,12 +104,13 @@ public:
         }
 
         if (!WriteReg8(0x59, 0x01)) {
+            ESP_LOGW(TAG, "BMI270 INIT_CTRL=1 write failed");
             return false;
         }
 
         uint8_t status = 0;
-        for (int i = 0; i < 50; ++i) {
-            vTaskDelay(pdMS_TO_TICKS(5));
+        for (int i = 0; i < 30; ++i) {
+            DelayMs(10);
             if (ReadReg(0x21, &status, 1) && (status & 0x0F) == 0x01) {
                 break;
             }
@@ -111,13 +123,17 @@ public:
         WriteReg8(0x7D, 0x0E);  // ACC + GYR + TEMP enable
         WriteReg8(0x40, 0xA8);  // ACC_CONF: 100Hz, normal filter, perf=1
         WriteReg8(0x41, 0x02);  // ACC_RANGE: +/-8g (4096 LSB/g)
-        vTaskDelay(pdMS_TO_TICKS(15));
+        DelayMs(30);
 
         ready_ = true;
         float ax = 0.0f, ay = 0.0f, az = 0.0f;
         ReadAccel(ax, ay, az);
         ESP_LOGI(TAG, "BMI270 initialized OK (status=0x%02x, a=%.2f,%.2f,%.2f)", status, ax, ay, az);
         return true;
+    }
+
+    static void DelayMs(uint32_t ms) {
+        vTaskDelay(std::max<TickType_t>(pdMS_TO_TICKS(ms), 1));
     }
 
     bool IsReady() const { return ready_; }
