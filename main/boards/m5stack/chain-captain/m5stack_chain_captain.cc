@@ -382,8 +382,8 @@ public:
             return;
         }
         DisplayLockGuard lock(this);
-        const int32_t fx = std::clamp(static_cast<int32_t>(std::lround(fish_x)), -26, 26);
-        const int32_t fy = std::clamp(static_cast<int32_t>(std::lround(fish_y)), -20, 20);
+        const int32_t fx = std::clamp<int32_t>(static_cast<int32_t>(std::lround(fish_x)), -26, 26);
+        const int32_t fy = std::clamp<int32_t>(static_cast<int32_t>(std::lround(fish_y)), -20, 20);
         if (emoji_box_ != nullptr) {
             lv_obj_align(emoji_box_, LV_ALIGN_CENTER, fx, fy);
         }
