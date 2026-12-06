@@ -123,7 +123,7 @@ public:
         WriteReg8(0x7D, 0x0E);  // ACC + GYR + TEMP enable
         WriteReg8(0x40, 0xA8);  // ACC_CONF: 100Hz, normal filter, perf=1
         WriteReg8(0x41, 0x02);  // ACC_RANGE: +/-8g (4096 LSB/g)
-        DelayMs(30);
+        DelayMs(60);
 
         ready_ = true;
         float ax = 0.0f, ay = 0.0f, az = 0.0f;
@@ -1505,6 +1505,8 @@ private:
     bool dizzy_stage2_ = false;
     int64_t dizzy_until_us_ = 0;
     int64_t last_jostle_us_ = 0;
+    int64_t jostle_window_us_ = 0;
+    int jostle_hits_ = 0;
     int64_t mood_recover_at_us_ = 0;
     uint32_t shake_msg_seq_ = 0;
     i2c_master_bus_handle_t i2c_bus_;
@@ -1981,6 +1983,9 @@ private:
                         current_rot_ = new_cand;
                         cand_rot_ = -1;
                         cand_rot_ticks_ = 0;
+                        lp_init_ = false;
+                        shake_energy_ = 0.0f;
+                        jostle_hits_ = 0;
                         display_->SetDisplayRotation(current_rot_);
                         if (!face_down_ && power_save_timer_ != nullptr) {
                             power_save_timer_->WakeUp();
@@ -2026,14 +2031,16 @@ private:
         }
         const float dx = gx - lp_gx_;
         const float dy = gy - lp_gy_;
-        const float dz = az - lp_gz_;
-        const float dyn = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float total_g = std::sqrt(ax * ax + ay * ay + az * az);
+        const float shake_g = std::fabs(total_g - 1.0f);
 
-        // 4. Underwater spring-damper physics for the fatfish
-        const float tx = std::clamp(lp_gx_ * 20.0f, -20.0f, 20.0f);
-        const float ty = std::clamp((lp_gy_ - 1.0f) * 14.0f, -14.0f, 14.0f);
-        fish_vx_ = (fish_vx_ + (tx - fish_x_) * 0.14f - dx * 15.0f) * 0.80f;
-        fish_vy_ = (fish_vy_ + (ty - fish_y_) * 0.14f - dy * 15.0f) * 0.80f;
+        // 4. Calm underwater spring-damper physics with deadzone for hand micro-tremors
+        const float imp_x = (std::fabs(dx) > 0.18f && shake_g > 0.25f) ? dx : 0.0f;
+        const float imp_y = (std::fabs(dy) > 0.18f && shake_g > 0.25f) ? dy : 0.0f;
+        const float tx = std::clamp(lp_gx_ * 14.0f, -16.0f, 16.0f);
+        const float ty = std::clamp((lp_gy_ - 1.0f) * 10.0f, -12.0f, 12.0f);
+        fish_vx_ = (fish_vx_ + (tx - fish_x_) * 0.11f - imp_x * 8.5f) * 0.76f;
+        fish_vy_ = (fish_vy_ + (ty - fish_y_) * 0.11f - imp_y * 8.5f) * 0.76f;
         fish_x_ += fish_vx_;
         fish_y_ += fish_vy_;
         if (fish_x_ > 26.0f) { fish_x_ = 26.0f; fish_vx_ *= -0.55f; }
@@ -2041,21 +2048,33 @@ private:
         if (fish_y_ > 20.0f) { fish_y_ = 20.0f; fish_vy_ *= -0.55f; }
         else if (fish_y_ < -20.0f) { fish_y_ = -20.0f; fish_vy_ *= -0.55f; }
 
-        // 5. Shake energy & multi-stage reactions
-        shake_energy_ = shake_energy_ * 0.90f + (dyn > 0.45f ? dyn : 0.0f);
+        // 5. Rotation-invariant shake energy & multi-stage reactions
+        shake_energy_ = shake_energy_ * 0.84f + (shake_g > 0.90f ? (shake_g - 0.55f) : 0.0f);
+        if (shake_g > 0.85f) {
+            if (now_us > jostle_window_us_) {
+                jostle_hits_ = 1;
+            } else {
+                ++jostle_hits_;
+            }
+            jostle_window_us_ = now_us + 280LL * 1000LL;
+        } else if (now_us > jostle_window_us_) {
+            jostle_hits_ = 0;
+        }
+
         dizzy_phase_ += dizzy_active_ ? 0.24f : 0.08f;
         bool burst_bubbles = false;
 
-        if (dyn > 0.65f && !face_down_ && power_save_timer_ != nullptr) {
+        if (shake_g > 0.85f && !face_down_ && power_save_timer_ != nullptr) {
             power_save_timer_->WakeUp();
         }
 
         if (active_page_ == AppPage::kAssistant && !face_down_ && dev_state == kDeviceStateIdle) {
-            if (!dizzy_active_ && shake_energy_ > 4.2f) {
+            if (!dizzy_active_ && shake_energy_ > 6.5f) {
                 dizzy_active_ = true;
                 dizzy_stage2_ = false;
                 dizzy_until_us_ = now_us + 4800LL * 1000LL;
                 last_jostle_us_ = now_us;
+                jostle_hits_ = 0;
                 burst_bubbles = true;
                 if (power_save_timer_ != nullptr) {
                     power_save_timer_->WakeUp();
@@ -2075,14 +2094,17 @@ private:
                 if (now_us >= dizzy_until_us_) {
                     dizzy_active_ = false;
                     shake_energy_ *= 0.2f;
+                    jostle_hits_ = 0;
                     TriggerTemporaryMood((shake_msg_seq_ & 1) ? "relaxed" : "embarrassed",
                                          "呼…终于稳下来了", 2200);
                 } else if (!dizzy_stage2_ && now_us >= dizzy_until_us_ - 3700LL * 1000LL) {
                     dizzy_stage2_ = true;
                     display_->SetEmotion((shake_msg_seq_ & 1) ? "silly" : "confused");
                 }
-            } else if (dyn > 0.55f && (now_us - last_jostle_us_) >= 1800LL * 1000LL) {
+            } else if ((shake_g > 1.35f || jostle_hits_ >= 2) &&
+                       (now_us - last_jostle_us_) >= 3000LL * 1000LL) {
                 last_jostle_us_ = now_us;
+                jostle_hits_ = 0;
                 burst_bubbles = true;
                 if (power_save_timer_ != nullptr) {
                     power_save_timer_->WakeUp();
